@@ -145,7 +145,8 @@ fn worker(cfg: Config, client: PathBuf, state: ui::Shared, self_updated: bool) {
     let has_text = !manifest.entries.is_empty();
     let has_files = !files_cfg.is_empty();
     let has_del = !manifest.text_deletes.is_empty();
-    if !has_text && !has_files && !has_del {
+    let has_plain = manifest.plain_containers.iter().any(|c| !c.entries.is_empty());
+    if !has_text && !has_files && !has_del && !has_plain {
         set(Phase::Done, 1.0, 1.0, "已是最新版本".into());
         return;
     }
@@ -176,7 +177,11 @@ fn worker(cfg: Config, client: PathBuf, state: ui::Shared, self_updated: bool) {
             return;
         }
     };
-    if plan.to_download.is_empty() && plan.files.is_empty() && plan.to_remove.is_empty() {
+    if plan.to_download.is_empty()
+        && plan.files.is_empty()
+        && plan.to_remove.is_empty()
+        && plan.plain.is_empty()
+    {
         let _ = update::write_local_version(&client, &plan.version, &[], &[]);
         // 本地已经和清单一致 ⇒ 上次更新是成功的，遗留的备份可以清了
         update::cleanup_backup(&client);
@@ -186,7 +191,8 @@ fn worker(cfg: Config, client: PathBuf, state: ui::Shared, self_updated: bool) {
 
     let n_text = plan.to_download.len();
     let n_files = plan.files.to_download.len() + plan.files.to_delete.len();
-    let total = n_text + n_files;
+    let n_plain = plan.plain.len();
+    let total = n_text + n_files + n_plain;
     let mut applied_text: Vec<String> = Vec::new();
     let mut applied_files: Vec<String> = Vec::new();
 
@@ -263,6 +269,28 @@ fn worker(cfg: Config, client: PathBuf, state: ui::Shared, self_updated: bool) {
                 set(Phase::Failed, 0.0, 0.0, format!("更新失敗：{}", trim(&e, 32)));
                 return;
             }
+        }
+    }
+
+    // ---- 明文容器通道（Tile.pak 等，索引不加密）----
+    if n_plain > 0 {
+        let mut prog = |desc: &str, i: usize, _n: usize, frac: f32| {
+            let done = (n_text + n_files + i) as f32 + frac;
+            let ovr = if total == 0 { 0.0 } else { done / (total as f32) };
+            set(
+                Phase::Working,
+                frac,
+                ovr,
+                (if desc.is_empty() {
+                    "正在下載更新…".to_string()
+                } else {
+                    format!("正在下載更新… {}", desc)
+                }),
+            );
+        };
+        if let Err(e) = update::apply_plain(&cfg.update_base, &client, &plan.plain, &mut prog) {
+            set(Phase::Failed, 0.0, 0.0, format!("更新失敗：{}", trim(&e, 32)));
+            return;
         }
     }
 
@@ -463,7 +491,8 @@ fn console_flow(cfg: &Config, client: &Path, self_updated: bool) {
     let has_text = !manifest.entries.is_empty();
     let has_files = !files_cfg.is_empty();
     let has_del = !manifest.text_deletes.is_empty();
-    if !has_text && !has_files && !has_del {
+    let has_plain = manifest.plain_containers.iter().any(|c| !c.entries.is_empty());
+    if !has_text && !has_files && !has_del && !has_plain {
         println!("清单为空，已是最新。");
         return;
     }
@@ -563,6 +592,25 @@ fn console_flow(cfg: &Config, client: &Path, self_updated: bool) {
             }
             Err(e) => {
                 eprintln!("文件通道失败: {}", e);
+                return;
+            }
+        }
+    }
+
+    if plan.plain.is_empty() {
+        println!("明文容器：无变更");
+    } else {
+        match update::apply_plain(&cfg.update_base, client, &plan.plain, &mut |d, i, n, frac| {
+            if frac <= 0.0 || frac >= 1.0 {
+                println!("  [容器 {}/{}] {}", i + 1, n, d)
+            } else {
+                print!("\r  [容器 {}/{}] {} {:.0}%   ", i + 1, n, d, frac * 100.0);
+                let _ = std::io::stdout().flush();
+            }
+        }) {
+            Ok(()) => println!("明文容器完成：写入 {} 条", plan.plain.len()),
+            Err(e) => {
+                eprintln!("明文容器失败: {}", e);
                 return;
             }
         }

@@ -1,7 +1,7 @@
 //! 更新逻辑：拉清单 → 验签 → 比对 → 只下差异 → 校验 → 合并 → 写版本
 
 use crate::http;
-use crate::manifest::{self, Entry, FileEntry, Files, Manifest};
+use crate::manifest::{self, Entry, FileEntry, Files, Manifest, PlainEntry};
 use l1pak::Container;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -43,7 +43,14 @@ impl FilePlan {
     }
 }
 
+/// 一个明文容器里待替换的条目
 #[derive(Debug, Clone)]
+pub struct PlainPatch {
+    pub pak: String,
+    pub idx: String,
+    pub entry: PlainEntry,
+}
+
 pub struct Plan {
     pub version: String,
     pub to_download: Vec<Entry>,
@@ -51,6 +58,8 @@ pub struct Plan {
     pub files: FilePlan,
     /// 要从 Text.pak 里删掉的条目名
     pub to_remove: Vec<String>,
+    /// 明文容器里内容不同、需要替换的条目
+    pub plain: Vec<PlainPatch>,
 }
 
 pub fn sha256_hex(data: &[u8]) -> String {
@@ -151,6 +160,29 @@ pub fn plan(m: &Manifest, c: Option<&Container>, client: &Path) -> Result<Plan, 
         }
     }
 
+    let mut plain = Vec::new();
+    for container in &m.plain_containers {
+        let pak = plain_file_name(&container.pak)?;
+        let idx = plain_file_name(&container.idx)?;
+        if pak == idx {
+            return Err(format!("明文容器的 pak 与 idx 不能同名：{}", pak));
+        }
+        let table = read_plain_index(&client.join(&idx), &client.join(&pak))?;
+        for e in &container.entries {
+            validate_plain_entry_name(&e.name)?;
+            let local = table.get(&e.name).ok_or_else(|| {
+                format!("明文容器 {} 里没有条目 {}", pak, e.name)
+            })?;
+            if local.0 != e.size || local.1 != e.sha256.trim().to_ascii_lowercase() {
+                plain.push(PlainPatch {
+                    pak: pak.clone(),
+                    idx: idx.clone(),
+                    entry: e.clone(),
+                });
+            }
+        }
+    }
+
     // Text 条目删除：只有本地确实存在才需要动手（删不到的忽略，保证幂等）
     let mut to_remove: Vec<String> = Vec::new();
     if !m.text_deletes.is_empty() {
@@ -168,7 +200,84 @@ pub fn plan(m: &Manifest, c: Option<&Container>, client: &Path) -> Result<Plan, 
         skipped,
         files,
         to_remove,
+        plain,
     })
+}
+
+/// 明文容器文件名：只允许当前目录下的普通文件名
+fn plain_file_name(raw: &str) -> Result<String, String> {
+    let name = raw.trim();
+    if name.is_empty()
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains(':')
+        || name.contains("..")
+    {
+        return Err(format!("明文容器文件名非法：{}", raw));
+    }
+    let path = safe_rel_path(name)?;
+    if path.components().count() != 1 {
+        return Err(format!("明文容器文件名不允许带子目录：{}", raw));
+    }
+    Ok(name.to_string())
+}
+
+fn validate_plain_entry_name(name: &str) -> Result<(), String> {
+    if name.is_empty() || name.len() > 19 || name.as_bytes().contains(&0) {
+        return Err(format!("明文条目名长度必须 1..=19 字节：{}", name));
+    }
+    if !name.is_ascii() {
+        return Err(format!("明文条目名必须是 ASCII：{}", name));
+    }
+    Ok(())
+}
+
+/// 读明文 idx。返回 name -> (size, sha256)。
+///
+/// 记录格式与 Text 相同（4 字节条数 + 28 字节记录），但索引和数据都不加密。
+/// 同名条目直接拒绝，避免改错其中一条。
+fn read_plain_index(idx_path: &Path, pak_path: &Path) -> Result<std::collections::HashMap<String, (u64, String)>, String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut idx = std::fs::File::open(idx_path)
+        .map_err(|e| format!("读 {} 失败: {}", idx_path.display(), e))?;
+    let mut pak = std::fs::File::open(pak_path)
+        .map_err(|e| format!("读 {} 失败: {}", pak_path.display(), e))?;
+    let pak_len = pak
+        .metadata()
+        .map_err(|e| format!("读 {} 失败: {}", pak_path.display(), e))?
+        .len();
+    let mut count_buf = [0u8; 4];
+    idx.read_exact(&mut count_buf)
+        .map_err(|e| format!("读 {} 条数失败: {}", idx_path.display(), e))?;
+    let count = u32::from_le_bytes(count_buf) as usize;
+    let mut body = vec![0u8; count * 28];
+    idx.read_exact(&mut body)
+        .map_err(|e| format!("读 {} 记录失败: {}", idx_path.display(), e))?;
+    let mut out = std::collections::HashMap::with_capacity(count);
+    for i in 0..count {
+        let s = i * 28;
+        let off = i32::from_le_bytes([body[s], body[s + 1], body[s + 2], body[s + 3]]);
+        let raw = &body[s + 4..s + 24];
+        let end = raw.iter().position(|&b| b == 0).unwrap_or(20);
+        let name = String::from_utf8_lossy(&raw[..end]).to_string();
+        let size = i32::from_le_bytes([body[s + 24], body[s + 25], body[s + 26], body[s + 27]]);
+        if name.is_empty() || off < 0 || size < 0 {
+            return Err(format!("明文索引记录损坏：{}", idx_path.display()));
+        }
+        let end_pos = off as u64 + size as u64;
+        if end_pos > pak_len {
+            return Err(format!("明文条目超出数据区：{} {}", pak_path.display(), name));
+        }
+        let mut data = vec![0u8; size as usize];
+        pak.seek(SeekFrom::Start(off as u64))
+            .map_err(|e| format!("定位 {} 失败: {}", name, e))?;
+        pak.read_exact(&mut data)
+            .map_err(|e| format!("读 {} 失败: {}", name, e))?;
+        if out.insert(name.clone(), (size as u64, sha256_hex(&data))).is_some() {
+            return Err(format!("明文容器有同名条目：{}", name));
+        }
+    }
+    Ok(out)
 }
 
 /// 相对路径白名单：只允许客户端目录内的普通相对路径
@@ -534,6 +643,7 @@ mod tests {
             ],
             files: None,
             launcher: None,
+            plain_containers: vec![],
             text_deletes: vec![],
             unsupported: None,
         };
@@ -579,6 +689,7 @@ mod tests {
             entries: vec![],
             files: None,
             launcher: None,
+            plain_containers: vec![],
             text_deletes: vec!["gone.html".into(), "never.html".into()],
             unsupported: None,
         };
@@ -707,6 +818,7 @@ mod tests {
             entries: vec![],
             files: Some(files),
             launcher: None,
+            plain_containers: vec![],
             text_deletes: vec![],
             unsupported: None,
         };
@@ -760,6 +872,148 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// 把明文条目追加到 pak 末尾，并只改 idx 里对应记录的偏移和大小。
+///
+/// 旧数据留在原处。先写两个临时文件，核对无误后再改名，避免写到一半损坏容器。
+pub fn apply_plain(
+    base: &str,
+    client: &Path,
+    patches: &[PlainPatch],
+    progress: &mut dyn FnMut(&str, usize, usize, f32),
+) -> Result<(), String> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    if patches.is_empty() {
+        return Ok(());
+    }
+    let base = if base.ends_with('/') {
+        base.to_string()
+    } else {
+        format!("{}/", base)
+    };
+    let total = patches.len();
+    let mut groups: std::collections::BTreeMap<(String, String), Vec<&PlainPatch>> =
+        std::collections::BTreeMap::new();
+    for patch in patches {
+        groups
+            .entry((patch.pak.clone(), patch.idx.clone()))
+            .or_default()
+            .push(patch);
+    }
+    let mut done = 0usize;
+    for ((pak_name, idx_name), items) in groups {
+        let pak_path = client.join(&pak_name);
+        let idx_path = client.join(&idx_name);
+        if is_locked(&pak_path) || is_locked(&idx_path) {
+            return Err(format!("文件被占用，请先关闭游戏再更新：{}", pak_name));
+        }
+        let mut downloaded = Vec::new();
+        for patch in &items {
+            let desc = format!("下载 {}", patch.entry.name);
+            progress(&desc, done, total, 0.0);
+            let url = format!(
+                "{}plain/{}/{}",
+                base,
+                url_encode(&pak_name),
+                url_encode(&patch.entry.name)
+            );
+            let data = http::get_with_progress(&url, MAX_FILE, Some(&mut |got: usize, t: usize| {
+                let frac = if t > 0 {
+                    (got as f32 / t as f32).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                progress(&desc, done, total, frac);
+            }))?;
+            if data.len() as u64 != patch.entry.size || sha256_hex(&data) != patch.entry.sha256 {
+                return Err(format!("明文条目校验失败 {}", patch.entry.name));
+            }
+            downloaded.push((*patch, data));
+            done += 1;
+            progress(&format!("写入 {}", patch.entry.name), done, total, 1.0);
+        }
+
+        let mut pak = std::fs::OpenOptions::new()
+            .read(true)
+            .open(&pak_path)
+            .map_err(|e| format!("读 {} 失败: {}", pak_name, e))?;
+        let mut idx = std::fs::read(&idx_path)
+            .map_err(|e| format!("读 {} 失败: {}", idx_name, e))?;
+        if idx.len() < 4 {
+            return Err(format!("明文索引过短：{}", idx_name));
+        }
+        let count = u32::from_le_bytes([idx[0], idx[1], idx[2], idx[3]]) as usize;
+        if idx.len() < 4 + count * 28 {
+            return Err(format!("明文索引记录不足：{}", idx_name));
+        }
+        let mut positions = std::collections::HashMap::new();
+        for i in 0..count {
+            let s = 4 + i * 28;
+            let raw = &idx[s + 4..s + 24];
+            let end = raw.iter().position(|&b| b == 0).unwrap_or(20);
+            let name = String::from_utf8_lossy(&raw[..end]).to_string();
+            if positions.insert(name, i).is_some() {
+                return Err(format!("明文容器有同名条目：{}", idx_name));
+            }
+        }
+        let tmp_pak = pak_path.with_extension("pak.plain_tmp");
+        let tmp_idx = idx_path.with_extension("idx.plain_tmp");
+        let copy_result = (|| -> Result<(), String> {
+            let mut out = std::fs::File::create(&tmp_pak)
+                .map_err(|e| format!("写 {} 失败: {}", tmp_pak.display(), e))?;
+            pak.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+            std::io::copy(&mut pak, &mut out).map_err(|e| format!("复制 {} 失败: {}", pak_name, e))?;
+            let mut cursor = out
+                .metadata()
+                .map_err(|e| e.to_string())?
+                .len();
+            for (patch, data) in &downloaded {
+                let pos = *positions
+                    .get(&patch.entry.name)
+                    .ok_or_else(|| format!("明文容器 {} 里没有 {}", pak_name, patch.entry.name))?;
+                out.write_all(data)
+                    .map_err(|e| format!("写入 {} 失败: {}", patch.entry.name, e))?;
+                let s = 4 + pos * 28;
+                idx[s..s + 4].copy_from_slice(&(cursor as i32).to_le_bytes());
+                idx[s + 24..s + 28].copy_from_slice(&(data.len() as i32).to_le_bytes());
+                cursor += data.len() as u64;
+            }
+            out.flush().map_err(|e| e.to_string())?;
+            std::fs::write(&tmp_idx, &idx)
+                .map_err(|e| format!("写 {} 失败: {}", tmp_idx.display(), e))?;
+            Ok(())
+        })();
+        if let Err(e) = copy_result {
+            let _ = std::fs::remove_file(&tmp_pak);
+            let _ = std::fs::remove_file(&tmp_idx);
+            return Err(e);
+        }
+        // 回读临时包，确认新偏移上的内容就是刚写入的明文
+        let mut check = std::fs::File::open(&tmp_pak)
+            .map_err(|e| format!("复核 {} 失败: {}", tmp_pak.display(), e))?;
+        for (patch, data) in &downloaded {
+            let pos = positions[&patch.entry.name];
+            let s = 4 + pos * 28;
+            let off = i32::from_le_bytes([idx[s], idx[s + 1], idx[s + 2], idx[s + 3]]) as u64;
+            let mut got = vec![0u8; data.len()];
+            check.seek(SeekFrom::Start(off)).map_err(|e| e.to_string())?;
+            check.read_exact(&mut got).map_err(|e| e.to_string())?;
+            if &got != data {
+                let _ = std::fs::remove_file(&tmp_pak);
+                let _ = std::fs::remove_file(&tmp_idx);
+                return Err(format!("明文条目回读不一致 {}", patch.entry.name));
+            }
+        }
+        if let Err(e) = replace_file(&tmp_pak, &pak_path) {
+            let _ = std::fs::remove_file(&tmp_idx);
+            return Err(e);
+        }
+        if let Err(e) = replace_file(&tmp_idx, &idx_path) {
+            return Err(format!("{} 已更新，但索引替换失败：{}", pak_name, e));
+        }
+    }
+    Ok(())
 }
 
 /// 文件通道执行结果

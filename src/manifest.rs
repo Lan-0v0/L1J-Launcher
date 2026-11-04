@@ -65,6 +65,29 @@ impl Files {
     }
 }
 
+/// 一个明文 pak/idx 容器里要替换的条目
+///
+/// `name` 是容器内条目名（如 `3830.til`），`size` / `sha256` 都是明文。
+/// 只允许替换已有条目：本地没有该条目时更新失败，不新增、不删除、不重排索引。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlainEntry {
+    pub name: String,
+    pub size: u64,
+    pub sha256: String,
+}
+
+/// 明文容器（`Tile.pak` 这种索引不加密的包）
+///
+/// `pak` / `idx` 只允许容器文件名，不允许带目录。下载地址是
+/// `{base}plain/{pak}/{url_encode(name)}`。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlainContainer {
+    pub pak: String,
+    pub idx: String,
+    #[serde(default)]
+    pub entries: Vec<PlainEntry>,
+}
+
 /// 登录器自身（可选段）
 ///
 /// 只给 `size` / `sha256`，**不含文件名**：玩家会把 exe 改名，更新目标一律取
@@ -107,6 +130,12 @@ pub struct Manifest {
     /// 所以新清单推下去不会让老客户端解析失败。
     #[serde(default)]
     pub launcher: Option<Launcher>,
+    /// 明文容器通道（如 `Tile.pak` / `Tile.idx`）
+    ///
+    /// 与 `entries` 不同：这些容器的索引**不加密**，数据区也是明文。
+    /// 老登录器没有这个字段，按未知字段忽略，不会因此整单失败。
+    #[serde(default)]
+    pub plain_containers: Vec<PlainContainer>,
     /// 要从 `Text.pak` 里**删除**的条目名
     ///
     /// 为什么不复用 `entries[].op:"delete"`：老登录器不认识这个 op，会走 replace
