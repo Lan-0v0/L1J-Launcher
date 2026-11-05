@@ -12,12 +12,14 @@ pub const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
 pub const WINHTTP_QUERY_CONTENT_LENGTH: u32 = 5;
 pub const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
 
-/// 联网超时（毫秒）：解析 3s / 连接 3s / 发送 5s / 接收 5s
-/// 没有它，服务器不可达时 WinHTTP 会按系统默认超时干等（几十秒），界面卡在「正在檢查更新…」
-const T_RESOLVE: i32 = 3000;
-const T_CONNECT: i32 = 3000;
-const T_SEND: i32 = 5000;
-const T_RECEIVE: i32 = 5000;
+/// 联网超时（毫秒）：解析 5s / 连接 5s / 发送 10s / 接收 30s
+/// 更新站排队时 5 秒接收超时会触发 Win32 12002；放宽后仍有上限，避免界面无限卡住。
+const T_RESOLVE: i32 = 5000;
+const T_CONNECT: i32 = 5000;
+const T_SEND: i32 = 10000;
+const T_RECEIVE: i32 = 30000;
+/// 瞬时超时、连接中断共重试 3 次（含首次）
+const DOWNLOAD_ATTEMPTS: u32 = 3;
 
 #[link(name = "winhttp")]
 extern "system" {
@@ -125,8 +127,49 @@ pub fn get(url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
     get_with_progress(url, max_bytes, None::<&mut dyn FnMut(usize, usize)>)
 }
 
+/// 12002/12029/12030 等瞬时网络错误才值得重试；HTTP 状态错误重试没有意义
+fn retryable(err: &str) -> bool {
+    const CODES: &[&str] = &[
+        "Win32 错误 12002", // ERROR_WINHTTP_TIMEOUT
+        "Win32 错误 12007", // ERROR_WINHTTP_NAME_NOT_RESOLVED
+        "Win32 错误 12029", // ERROR_WINHTTP_CANNOT_CONNECT
+        "Win32 错误 12030", // ERROR_WINHTTP_CONNECTION_ERROR
+        "Win32 错误 12031", // ERROR_WINHTTP_CONNECTION_RESET? 实际为 RESEND_REQUEST
+        "Win32 错误 12152", // ERROR_WINHTTP_INVALID_SERVER_RESPONSE
+    ];
+    CODES.iter().any(|code| err.contains(code))
+}
+
 /// 带进度回调的下载：`progress(已收字节, 总字节)`，总字节未知时为 0
 pub fn get_with_progress(
+    url: &str,
+    max_bytes: usize,
+    mut progress: Option<&mut dyn FnMut(usize, usize)>,
+) -> Result<Vec<u8>, String> {
+    let mut last = String::new();
+    for attempt in 0..DOWNLOAD_ATTEMPTS {
+        // 进度回调只在一次尝试内存活，避免重试循环延长它的借用生命周期
+        let mut attempt_progress;
+        let progress_ref: Option<&mut dyn FnMut(usize, usize)> = match progress.as_deref_mut() {
+            Some(cb) => {
+                attempt_progress = |got, total| cb(got, total);
+                Some(&mut attempt_progress)
+            }
+            None => None,
+        };
+        match get_once(url, max_bytes, progress_ref) {
+            Ok(data) => return Ok(data),
+            Err(e) if retryable(&e) && attempt + 1 < DOWNLOAD_ATTEMPTS => {
+                last = e;
+                std::thread::sleep(std::time::Duration::from_millis(400 * (attempt as u64 + 1)));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last)
+}
+
+fn get_once(
     url: &str,
     max_bytes: usize,
     mut progress: Option<&mut dyn FnMut(usize, usize)>,

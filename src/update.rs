@@ -395,8 +395,95 @@ pub fn is_locked(_p: &Path) -> bool {
     false
 }
 
-/// 原子替换：先写临时文件，再用 MoveFileEx(REPLACE_EXISTING) 覆盖
+const REPLACE_RETRIES: u32 = 3;
+const REPLACE_RETRY_DELAY_MS: u64 = 200;
+const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
+
+/// 清掉目标的只读属性。属性读不到时不阻断，交给后面的替换重试报真实错误。
+#[cfg(windows)]
+fn clear_readonly(path: &Path) {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFileAttributesW(name: *const u16) -> u32;
+        fn SetFileAttributesW(name: *const u16, attrs: u32) -> i32;
+    }
+    if !path.exists() {
+        return;
+    }
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
+    if attrs == u32::MAX || attrs & FILE_ATTRIBUTE_READONLY == 0 {
+        return;
+    }
+    let _ = unsafe { SetFileAttributesW(wide.as_ptr(), attrs & !FILE_ATTRIBUTE_READONLY) };
+}
+
+#[cfg(not(windows))]
+fn clear_readonly(_path: &Path) {}
+
+/// 原子替换：先清只读并直接覆盖；若文件被占用，则把原文件改名腾位后再就位。
 fn replace_file(tmp: &Path, dest: &Path) -> Result<(), String> {
+    clear_readonly(dest);
+    let mut last = String::new();
+    for attempt in 0..REPLACE_RETRIES {
+        match replace_file_once(tmp, dest) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last = e;
+                if attempt + 1 < REPLACE_RETRIES {
+                    std::thread::sleep(std::time::Duration::from_millis(REPLACE_RETRY_DELAY_MS));
+                    clear_readonly(dest);
+                }
+            }
+        }
+    }
+    match replace_file_by_rename(tmp, dest) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = std::fs::remove_file(tmp);
+            Err(format!("{}；改名腾位也失败：{}", last, e))
+        }
+    }
+}
+
+/// 直接覆盖失败时的兜底：原文件改成 `.replaced`，临时文件再改成原名。
+/// 适用于 Tile.pak 这类被索引服务或残留句柄占用、不能原地覆盖的文件。
+fn replace_file_by_rename(tmp: &Path, dest: &Path) -> Result<(), String> {
+    if !dest.exists() {
+        return replace_file_once(tmp, dest);
+    }
+    let parked = unique_sibling(dest, "replaced");
+    clear_readonly(dest);
+    rename_file(dest, &parked)?;
+    if let Err(e) = rename_file(tmp, dest) {
+        let _ = rename_file(&parked, dest);
+        return Err(e);
+    }
+    let _ = std::fs::remove_file(&parked);
+    Ok(())
+}
+
+fn unique_sibling(path: &Path, marker: &str) -> PathBuf {
+    let name = path
+        .file_name()
+        .map(|v| v.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".to_string());
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    for i in 0..100 {
+        let candidate = dir.join(format!("{}.{}.{}", name, marker, i));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    dir.join(format!("{}.{}.fallback", name, marker))
+}
+
+fn rename_file(from: &Path, to: &Path) -> Result<(), String> {
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
@@ -404,18 +491,47 @@ fn replace_file(tmp: &Path, dest: &Path) -> Result<(), String> {
         extern "system" {
             fn MoveFileExW(existing: *const u16, newname: *const u16, flags: u32) -> i32;
         }
+        const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+        let a = wide_path(from);
+        let b = wide_path(to);
+        let ok = unsafe { MoveFileExW(a.as_ptr(), b.as_ptr(), MOVEFILE_WRITE_THROUGH) };
+        if ok == 0 {
+            return Err(format!(
+                "{} → {} ({})",
+                from.display(),
+                to.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+        return Ok(());
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(from, to).map_err(|e| format!("{} → {} ({})", from.display(), to.display(), e))
+    }
+}
+
+#[cfg(windows)]
+fn wide_path(path: &Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    path.as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+/// 单次原子替换。失败时保留临时文件，供外层重试。
+fn replace_file_once(tmp: &Path, dest: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn MoveFileExW(existing: *const u16, newname: *const u16, flags: u32) -> i32;
+        }
         const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
         const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
-        let a: Vec<u16> = tmp
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        let b: Vec<u16> = dest
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
+        let a = wide_path(tmp);
+        let b = wide_path(dest);
         let ok = unsafe {
             MoveFileExW(
                 a.as_ptr(),
@@ -424,7 +540,6 @@ fn replace_file(tmp: &Path, dest: &Path) -> Result<(), String> {
             )
         };
         if ok == 0 {
-            let _ = std::fs::remove_file(tmp);
             return Err(format!(
                 "替换文件失败 {}: {}",
                 dest.display(),
@@ -984,6 +1099,9 @@ pub fn apply_plain(
                 .map_err(|e| format!("写 {} 失败: {}", tmp_idx.display(), e))?;
             Ok(())
         })();
+        // 必须先放开原包句柄。Windows 不允许改名一个仍被本进程打开的文件，
+        // 否则 MoveFileEx 会返回拒绝访问，哪怕管理员权限和只读属性都没问题。
+        drop(pak);
         if let Err(e) = copy_result {
             let _ = std::fs::remove_file(&tmp_pak);
             let _ = std::fs::remove_file(&tmp_idx);
