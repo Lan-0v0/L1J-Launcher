@@ -491,7 +491,6 @@ fn unique_sibling(path: &Path, marker: &str) -> PathBuf {
 fn rename_file(from: &Path, to: &Path) -> Result<(), String> {
     #[cfg(windows)]
     {
-        use std::os::windows::ffi::OsStrExt;
         #[link(name = "kernel32")]
         extern "system" {
             fn MoveFileExW(existing: *const u16, newname: *const u16, flags: u32) -> i32;

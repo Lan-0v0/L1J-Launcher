@@ -107,7 +107,6 @@ extern "system" {
     fn GetSystemMetrics(idx: i32) -> i32;
     fn LoadCursorW(inst: *mut c_void, name: *const u16) -> *mut c_void;
     fn LoadIconW(inst: *mut c_void, name: *const u16) -> *mut c_void;
-    fn SetCapture(h: *mut c_void) -> *mut c_void;
     fn ReleaseCapture() -> i32;
     fn SendMessageW(h: *mut c_void, m: u32, w: usize, l: isize) -> isize;
     fn DrawTextW(dc: *mut c_void, text: *const u16, len: i32, rc: *mut RECT, fmt: u32) -> i32;

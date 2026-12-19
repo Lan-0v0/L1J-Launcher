@@ -208,11 +208,11 @@ fn worker(cfg: Config, client: PathBuf, state: ui::Shared, self_updated: bool) {
                 Phase::Working,
                 frac,
                 ovr,
-                (if desc.is_empty() {
+                if desc.is_empty() {
                     "正在下載更新…".to_string()
                 } else {
                     format!("正在下載更新… {}", desc)
-                }),
+                },
             );
         };
         match update::apply(
@@ -241,11 +241,11 @@ fn worker(cfg: Config, client: PathBuf, state: ui::Shared, self_updated: bool) {
                 Phase::Working,
                 frac,
                 ovr,
-                (if desc.is_empty() {
+                if desc.is_empty() {
                     "正在下載更新…".to_string()
                 } else {
                     format!("正在下載更新… {}", desc)
-                }),
+                },
             );
         };
         match update::apply_files(
@@ -281,11 +281,11 @@ fn worker(cfg: Config, client: PathBuf, state: ui::Shared, self_updated: bool) {
                 Phase::Working,
                 frac,
                 ovr,
-                (if desc.is_empty() {
+                if desc.is_empty() {
                     "正在下載更新…".to_string()
                 } else {
                     format!("正在下載更新… {}", desc)
-                }),
+                },
             );
         };
         if let Err(e) = update::apply_plain(&cfg.update_base, &client, &plan.plain, &mut prog) {

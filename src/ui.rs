@@ -195,26 +195,20 @@ extern "system" {
     fn DestroyWindow(h: *mut c_void) -> i32;
     fn BeginPaint(h: *mut c_void, ps: *mut PAINTSTRUCT) -> *mut c_void;
     fn EndPaint(h: *mut c_void, ps: *const PAINTSTRUCT) -> i32;
-    fn GetDC(h: *mut c_void) -> *mut c_void;
-    fn ReleaseDC(h: *mut c_void, dc: *mut c_void) -> i32;
     fn GetSystemMetrics(idx: i32) -> i32;
-    fn InvalidateRect(h: *mut c_void, r: *const c_void, erase: i32) -> i32;
+    fn InvalidateRect(h: *mut c_void, rc: *const RECT, erase: i32) -> i32;
     fn SetTimer(h: *mut c_void, id: usize, elapse: u32, proc: *mut c_void) -> usize;
     fn KillTimer(h: *mut c_void, id: usize) -> i32;
     fn LoadCursorW(inst: *mut c_void, name: *const u16) -> *mut c_void;
     fn LoadIconW(inst: *mut c_void, name: *const u16) -> *mut c_void;
-    fn SetCapture(h: *mut c_void) -> *mut c_void;
     fn ReleaseCapture() -> i32;
     fn SendMessageW(h: *mut c_void, m: u32, w: usize, l: isize) -> isize;
     fn DrawTextW(dc: *mut c_void, text: *const u16, len: i32, rc: *mut RECT, fmt: u32) -> i32;
     fn FillRect(dc: *mut c_void, rc: *const RECT, brush: *mut c_void) -> i32;
-    fn GetClientRect(h: *mut c_void, rc: *mut RECT) -> i32;
 }
 
 #[link(name = "gdi32")]
 extern "system" {
-    fn CreateCompatibleDC(dc: *mut c_void) -> *mut c_void;
-    fn DeleteDC(dc: *mut c_void) -> i32;
     fn SelectObject(dc: *mut c_void, obj: *mut c_void) -> *mut c_void;
     fn DeleteObject(obj: *mut c_void) -> i32;
     fn CreateSolidBrush(color: u32) -> *mut c_void;
@@ -227,8 +221,6 @@ extern "system" {
                      xs: i32, ys: i32, ws: i32, hs: i32,
                      bits: *const c_void, bi: *const BITMAPINFOHEADER, usage: u32, rop: u32) -> i32;
     fn FrameRect(dc: *mut c_void, rc: *const RECT, brush: *mut c_void) -> i32;
-    fn CreateBitmap(w: i32, h: i32, planes: u32, bits: u32, data: *const c_void) -> *mut c_void;
-    fn CreatePatternBrush(bmp: *mut c_void) -> *mut c_void;
 }
 
 #[link(name = "kernel32")]
@@ -240,18 +232,15 @@ const WM_DESTROY: u32 = 0x0002;
 const WM_PAINT: u32 = 0x000F;
 const WM_CLOSE: u32 = 0x0010;
 const WM_LBUTTONDOWN: u32 = 0x0201;
-const WM_LBUTTONUP: u32 = 0x0202;
 const WM_MOUSEMOVE: u32 = 0x0200;
 const WM_TIMER: u32 = 0x0113;
 const WM_NCLBUTTONDOWN: u32 = 0x00A1;
 const HTCAPTION: usize = 2;
 const WS_POPUP: u32 = 0x8000_0000;
-const WS_SYSMENU: u32 = 0x0008_0000;
 const SW_SHOW: i32 = 5;
 const CS_HREDRAW: u32 = 0x0002;
 const CS_VREDRAW: u32 = 0x0001;
 const DT_LEFT: u32 = 0x0000;
-const DT_CENTER: u32 = 0x0001;
 const DT_VCENTER: u32 = 0x0004;
 const DT_SINGLELINE: u32 = 0x0020;
 const DT_NOPREFIX: u32 = 0x0800;
@@ -269,7 +258,6 @@ mod imp {
         pub w: i32,
         pub h: i32,
         pub bits: Vec<u8>, // BGRA，自顶向下
-        pub dim: Vec<u8>,  // 50% 暗化副本（禁用态）
     }
 
     pub fn parse_bg() -> Bg {
@@ -292,12 +280,7 @@ mod imp {
                 bits[dst + 3] = 255;
             }
         }
-        let dim = bits
-            .iter()
-            .map(|v| (v / 2) as u8)
-            .collect::<Vec<u8>>();
-        let _ = &mut bits;
-        Bg { w, h, bits, dim }
+        Bg { w, h, bits }
     }
 
     fn wide(s: &str) -> Vec<u16> {
@@ -375,25 +358,6 @@ mod imp {
                   DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     }
 
-    unsafe fn dim_rect(hdc: *mut c_void, bg: &Bg, r: (i32, i32, i32, i32)) {
-        let (l, t, rr, b) = r;
-        let bi = BITMAPINFOHEADER {
-            bi_size: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            bi_width: bg.w,
-            bi_height: -bg.h,
-            bi_planes: 1,
-            bi_bit_count: 32,
-            bi_compression: BI_RGB,
-            bi_size_image: 0,
-            bi_x_pels: 0,
-            bi_y_pels: 0,
-            bi_clr_used: 0,
-            bi_clr_important: 0,
-        };
-        StretchDIBits(hdc, l, t, rr - l, b - t, l, t, rr - l, b - t,
-                      bg.dim.as_ptr() as *const c_void, &bi, DIB_RGB_COLORS, SRCCOPY);
-    }
-
     unsafe fn frame(hdc: *mut c_void, r: (i32, i32, i32, i32), color: u32) {
         let br = CreateSolidBrush(color);
         let rc = RECT { left: r.0, top: r.1, right: r.2, bottom: r.3 };
@@ -433,7 +397,6 @@ mod imp {
                 draw_bg(hdc, &bg);
 
                 let st = crate::ui::STATE.get().map(|s| s.lock().unwrap().clone()).unwrap_or_default();
-                let dim = !matches!(st.phase, Phase::Done | Phase::Failed);
                 // 蓝条：有进度画实心，无进度（等待服务器）画来回流动的块
                 if is_indeterminate(&st) {
                     draw_marquee(hdc, BAR1_Y, TICK.load(Ordering::Relaxed));
@@ -441,7 +404,6 @@ mod imp {
                     draw_bar(hdc, BAR1_Y, st.current, &BLUE, false);
                 }
                 draw_bar(hdc, BAR2_Y, st.overall, &RED, false);
-                let _ = dim; // 方案B：不动「開始」的图，只在逻辑上禁用点击
 
                 let font = CreateFontW(-12, 0, 0, 0, 400, 0, 0, 0, 134, 0, 0, 5, 0,
                                        wide("Microsoft YaHei").as_ptr());
