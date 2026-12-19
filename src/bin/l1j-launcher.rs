@@ -109,7 +109,7 @@ fn worker(cfg: Config, client: PathBuf, state: ui::Shared, self_updated: bool) {
     // 不存在"更新做到一半换了程序"的中间态。
     match selfupdate::run(
         &cfg.update_base,
-        manifest.launcher.as_ref(),
+        None, // [native] 关闭自更新：避免被服务器上的旧启动器覆盖
         self_updated,
         &mut |frac| {
             set(
@@ -328,35 +328,11 @@ fn do_launch(cfg: &Config, client: &Path) -> Result<(), String> {
     #[cfg(windows)]
     {
         l1j_launcher::launch::set_extra_patches(parse_patches(&cfg.extra_patches));
-        if cfg.use_vendor_dialog && !cfg.game_exe.to_lowercase().ends_with(".bin") {
-            let ini = format!("{}.ini",
-                std::path::Path::new(&cfg.game_exe)
-                    .file_stem().map(|v| v.to_string_lossy().to_string()).unwrap_or_default());
-            let src = client.join("servers.ini");
-            if src.is_file() {
-                match std::fs::copy(&src, client.join(&ini)) {
-                    Ok(_) => log_line(&format!("已写 {}（来自 servers.ini）", ini)),
-                    Err(e) => log_line(&format!("复制 servers.ini 失败: {}", e)),
-                }
-            } else {
-                log_line("缺少 servers.ini");
-            }
-            return launch::launch_game(client, &cfg.game_exe);
-        }
         if cfg.dev_skip_select {
             let pick = cfg.servers.iter().position(|x| x.enabled).unwrap_or(0);
             let sv = &cfg.servers[pick];
             log_line(&format!("选中: {} ip={} port={:?}", sv.name, sv.ip, sv.port));
 
-            l1j_launcher::launch::set_real_server(&format!("{}:{}", sv.ip, sv.port.unwrap_or(2000)));
-            if let Some(blob) = sv.server_data.as_deref() {
-                let ini = if cfg.game_exe.to_lowercase().ends_with(".bin") {
-                    "Login.ini".to_string()
-                } else {
-                    format!("{}.ini", std::path::Path::new(&cfg.game_exe).file_stem().map(|v| v.to_string_lossy().to_string()).unwrap_or_default())
-                };
-                log_line(&format!("写 {}: {:?}", ini, l1j_launcher::launch::write_server_data(client, &ini, blob)));
-            }
             return match cfg.launch_arg.as_deref() {
                 Some(a) if !a.trim().is_empty() => {
                     l1j_launcher::launch::launch_game_with_args(client, &cfg.game_exe, a.trim())
@@ -380,36 +356,6 @@ fn do_launch(cfg: &Config, client: &Path) -> Result<(), String> {
                 Some(i) => {
                     let sv = &cfg.servers[i];
                     log_line(&format!("选中: {} ip={} port={:?}", sv.name, sv.ip, sv.port));
-                    launch::set_click_index(i);
-                    {
-                        let ini = if cfg.game_exe.to_lowercase().ends_with(".bin") { "Login.ini".to_string() }
-                                  else { format!("{}.ini", std::path::Path::new(&cfg.game_exe).file_stem().map(|v| v.to_string_lossy().to_string()).unwrap_or_default()) };
-                        if let Ok(tpl) = std::fs::read(client.join("servers.ini")) {
-                            // 按字节切块（区名是 GBK，绝不能转 UTF-8），只写被选中的那一块
-                            let key = b"[Server";
-                            let mut starts: Vec<usize> = Vec::new();
-                            let mut k = 0usize;
-                            while k + key.len() <= tpl.len() {
-                                if &tpl[k..k + key.len()] == key { starts.push(k); k += key.len(); }
-                                else { k += 1; }
-                            }
-                            if let Some(&st) = starts.get(i) {
-                                let end = starts.get(i + 1).copied().unwrap_or(tpl.len());
-                                let _ = std::fs::write(client.join(&ini), &tpl[st..end]);
-                                log_line(&format!("已写 {}（仅第 {} 区）", ini, i + 1));
-                            }
-                        }
-                    }
-
-                    launch::set_real_server(&format!("{}:{}", sv.ip, sv.port.unwrap_or(2000)));
-                    if let Some(blob) = sv.server_data.as_deref() {
-                        let ini = if cfg.game_exe.to_lowercase().ends_with(".bin") {
-                    "Login.ini".to_string()
-                } else {
-                    format!("{}.ini", std::path::Path::new(&cfg.game_exe).file_stem().map(|v| v.to_string_lossy().to_string()).unwrap_or_default())
-                };
-                        log_line(&format!("写 {}: {:?}", ini, launch::write_server_data(client, &ini, blob)));
-                    }
                     launch::launch_game_with_ip(client, &cfg.game_exe, &sv.ip)
                 }
                 None => Err("未选择区服".into()),
@@ -428,7 +374,7 @@ fn do_launch(cfg: &Config, client: &Path) -> Result<(), String> {
 fn log_line(msg: &str) {
     use std::io::Write;
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true)
-        .open("D://l1log//log_line.txt") {
+        .open("launcher.log") {
         let _ = writeln!(f, "[{}] {}", chrono_now(), msg);
     }
 }
@@ -467,7 +413,7 @@ fn console_flow(cfg: &Config, client: &Path, self_updated: bool) {
     // ---- 登录器自更新（console 模式只提示，不重启）----
     match selfupdate::run(
         &cfg.update_base,
-        manifest.launcher.as_ref(),
+        None, // [native] 关闭自更新：避免被服务器上的旧启动器覆盖
         self_updated,
         &mut |frac| {
             print!("\r  [登录器] {:.0}%   ", frac * 100.0);

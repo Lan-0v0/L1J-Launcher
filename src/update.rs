@@ -141,6 +141,11 @@ pub fn plan(m: &Manifest, c: Option<&Container>, client: &Path) -> Result<Plan, 
     let f = m.files.clone().unwrap_or_default();
     let mut files = FilePlan::default();
     for e in &f.entries {
+        // [native] 本地 launcher.json 由我们维护（指向直启 TW13032701.bin），不被更新通道覆盖
+        if e.path.replace('\\', "/").eq_ignore_ascii_case("launcher.json") {
+            files.skipped += 1;
+            continue;
+        }
         let rel = safe_rel_path(&e.path)?;
         let dest = client.join(&rel);
         let same = match sha256_file(&dest) {
