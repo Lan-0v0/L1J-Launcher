@@ -126,47 +126,53 @@ Windows 只锁运行中 exe 的**映像节**，不锁**目录项**：可以改�
 
 ## 启动流程
 
+**自研直启链**（不套 `login_old.exe` / `quiet.dll` 那层厂商外壳）：
+
 ```
 更新（失败可跳过，直接进游戏）→ 选区窗口（真实 ping，绿/黄/红/灰）→
-按选区把 `servers.ini` 里对应的那一段**按字节**切出来写进 `login_old.ini`（只写选中的那一条）→
-把选中区 IP 转成十进制整数作为**启动参数** → CreateProcess 拉起厂商登录器 →
-注入 quiet.dll 隐藏其选区弹窗 → 客户端连服
-
-> ⚠️ 真正决定连到哪台服务器的是 **`ServerData` 密文**（Encode 生成、含 IP+端口，游戏启动时自己解密）。
-> 启动参数里的十进制 IP 是冗余的：`Encode/README.md` 记录 2026-10-19 实测「命令行参数与此无关」。
-> `apply_lineage_cfg()`（写 `lineage.cfg`）是**死代码**，全仓库没有调用点。
-> ⇒ **换服务器 IP 时，必须用 Encode 重新生成 `servers.ini` 的 ServerData**，只改 `launcher.json` 不够。
+把选中区 IP 转成十进制整数作为**启动参数** → 挂起创建游戏本体 `TW13032701.bin` →
+建共享内存 `tcuhwmyi` 启动标记 → 远程线程 `LoadLibraryW` 注入 `login.dll` →
+恢复游戏主线程 → 游戏自己弹账密窗并连服
 ```
 
-- 厂商登录器 **ini 有多条时永远只用第一条**，所以只写选中的那一块（按字节切 GBK，不转码）
-- `quiet.dll` 用 `SetWinEventHook(EVENT_OBJECT_SHOW)` 拦住厂商选区窗，再用 `BM_CLICK` 点「进入游戏」
+- `login.dll` 是厂商的账密对话框 + 本地中继，由游戏在**挂起态**被注入后接管；
+  注入失败（返回基址 0）会直接报错，不会让游戏静默停在启动画面。
+- 共享内存 `tcuhwmyi` 结构：`+0x08 = 1`、`+0x0C = 0xF5C645C4`、`+0x14` 起 UTF-16 的
+  `<游戏名>.pak`。写全 0 会让 `login.dll` 走降级路径（连壳内默认地址）。
+- 运行期补丁 `0x4D5AF2` / `0x4E4320` **仅对未脱壳的原始 bin 有意义**。脱壳重建版
+  落盘已是 `90 E9`，读不到 `want` 自然跳过，不算错误。
+- 真正决定连到哪台服务器的是 **`login.dll` 里的连接配置**；启动参数里的十进制 IP
+  是冗余的（2026-10-19 实测「命令行参数与此无关」）。
+
+> 厂商链（`login_old.exe` + `quiet.dll` + `servers.ini` 的 `ServerData`）已整条退役，
+> 相关代码已从仓库删除。旧方案保存在 `backup/ffa47e1-lineage-exe` 分支。
 
 ---
 
 ## 客户端目录布局
 
 ```
-龙潭天堂\
-  Login.exe            ← 唯一入口
+自研客户端\
+  Login.exe            ← 唯一入口（本程序）
   launcher.json        ← 配置（更新地址 / 公钥 / 区服列表）
   Login.ico            ← 图标源（编译期已内嵌，运行时不需要它）
   skin\                ← 厂商皮肤源（登录器底图从这里取，必须保留）
-  login_old.exe        ← 原厂商登录器（改名后保留）
-  login_old.ini / login_old.cfg
+  TW13032701.bin       ← 游戏本体（脱壳重建版，已内置厂商运行期补丁）
+  login.dll            ← 厂商账密对话框 + 本地中继（挂起态注入）
   Text.pak / Text.idx  ← 要被更新的容器
   backup_l1j\          ← 自动备份（容器 + 每次文件更新的旧版本）
   L1J_Update.json      ← 本地版本记录（由本程序写）
 ```
 
-> 原 `login.exe` 改名 `login_old.exe` 时，`Login.ini` / `Login.cfg` **必须一起改名**
-> （配置名跟着 exe 基名走，不改名会导致区服列表空白）。
+> 厂商链文件（`login_old.exe` / `login_old.dll` / `login_old.cfg` / `quiet.dll` /
+> `servers.ini`）已从客户端目录移到 `_vendor_chain_backup\` 备查，链路不再需要它们。
 
 ## `launcher.json`
 
 ```json
 {
   "update_base": "http://<host>:1999/",
-  "game_exe": "login_old.exe",
+  "game_exe": "TW13032701.bin",
   "client_dir": ".",
   "public_key": "c74b4736...（64 个 hex 字符）",
   "launch_on_error": true,
@@ -180,8 +186,10 @@ Windows 只锁运行中 exe 的**映像节**，不锁**目录项**：可以改�
 
 - `launch_on_error`：拉不到清单 / 验签失败时是否仍直接进游戏（默认 `true`）
 - `servers[].ip`：**可填 IPv4（`1.2.3.4`），也可填域名 / DDNS 主机名**；域名会在启动前解析成 IPv4
-  （用于选区 ping 和启动参数。真正的游戏连接地址仍由 `ServerData` 决定）
+  （用于选区 ping 和启动参数）
 - `servers` ≥ 2 时启动前弹选区窗口；`enabled: false` 的点显示为灰点且不可选
+- `game_exe` 指向游戏本体。更新通道会**跳过 `launcher.json` 本身**，
+  避免服务器上的旧清单把直启配置改回厂商链。
 
 ---
 
@@ -289,7 +297,6 @@ Win7 根本不存在的 API：
 
 Win7 加载器解析这些 API Set forwarder 时**直接抛访问违例**，表现为
 「应用程序无法正常启动 (0xc0000005)」，**且不会提示缺少 DLL**，极难排查。
-`quiet.dll` 同理（旧版还多一个 `WS2_32!GetHostNameW`）。
 
 正确 target 是 `i686-win7-windows-gnu`（Tier 3，`target_vendor="win7"`，无预编译 std）：
 
@@ -300,7 +307,7 @@ Win7 加载器解析这些 API Set forwarder 时**直接抛访问违例**，表�
 **打包前必须过导入表守卫**（`build-win7.sh` 已自动调用）：
 
 ```bash
-python tools/win7/check_pe_imports.py dist-win7/l1j-launcher.exe quiet.dll
+python tools/win7/check_pe_imports.py dist-win7/l1j-launcher.exe
 # 退出码 0 = 干净；1 = 有 Win8+ 导入，禁止发布
 ```
 
