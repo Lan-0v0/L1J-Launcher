@@ -24,6 +24,8 @@ TC="nightly-x86_64-pc-windows-gnu"
 
 export PATH="$MINGW:$HOME/.cargo/bin:$PATH"
 export CARGO_TARGET_I686_WIN7_WINDOWS_GNU_LINKER="$MINGW/gcc.exe"
+# build.rs 用 windres 嵌图标；显式给绝对路径，避免 cargo 子进程 PATH 里找不到 windres.exe
+export WINDRES="$MINGW/windres.exe"
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 case "$ROOT" in

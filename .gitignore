@@ -4,3 +4,6 @@ target/
 keys/*.key
 keys/*.seed
 keys/*.pem
+
+# 构建产物目录
+dist*/

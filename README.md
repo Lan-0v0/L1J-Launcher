@@ -314,7 +314,7 @@ python tools/win7/check_pe_imports.py dist-win7/l1j-launcher.exe
 **三个坑**（换机器必看）：
 
 1. **源码放在含中文的路径下，MinGW 的 `ld` 会失败**（找不到 `*.rcgu.o`）→ 构建目录必须是纯 ASCII
-2. `windres` 只有 `windres.exe`，**不要**设 `WINDRES=i686-w64-mingw32-windres.exe`（会启动失败）
+2. `windres` 只有 `windres.exe`，**不要**设 `WINDRES=i686-w64-mingw32-windres.exe`（会启动失败；`build-win7.sh` 已自动 `export WINDRES="$MINGW/windres.exe"`）
 3. `cargo` 在 `C:\Users\<user>\.cargo\bin`，**不要**把 `CARGO_HOME` 指到别处（会 command not found）
 
 图标由 `icon.rc` + `build.rs` 在编译期嵌入（`assets/app.ico` 换成新图后重编译即可）。
