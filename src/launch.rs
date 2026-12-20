@@ -222,10 +222,17 @@ mod imp {
         b1[..CNT_LIMIT.len()].copy_from_slice(CNT_LIMIT);
         let mut b2 = [0u8; 35];
         b2[..OVERLOAD.len()].copy_from_slice(OVERLOAD);
-        let mut n = 0usize;
-        let _ = WriteProcessMemory(proc, 0x0071_5D20 as *mut c_void, b1.as_ptr() as *const c_void, 35, &mut n);
-        let _ = WriteProcessMemory(proc, 0x0071_5D44 as *mut c_void, b2.as_ptr() as *const c_void, 35, &mut n);
-        let _ = WriteProcessMemory(proc, 0x0071_76DC as *mut c_void, CAPTION.as_ptr() as *const c_void, CAPTION.len(), &mut n);
+        // 这些文案在 .text 段（只读代码页），必须先 VirtualProtectEx 放开写权限
+        unsafe fn put(proc: *mut c_void, va: usize, data: &[u8]) {
+            let mut old = 0u32;
+            let _ = VirtualProtectEx(proc, va as *mut c_void, data.len(), 0x40, &mut old);
+            let mut n = 0usize;
+            let _ = WriteProcessMemory(proc, va as *mut c_void, data.as_ptr() as *const c_void, data.len(), &mut n);
+            let _ = VirtualProtectEx(proc, va as *mut c_void, data.len(), old, &mut old);
+        }
+        put(proc, 0x0071_5D20, &b1);
+        put(proc, 0x0071_5D44, &b2);
+        put(proc, 0x0071_76DC, CAPTION);
     }
 
     /// 厂商登录器给游戏打的两处运行期补丁：(地址, 期望原字节, 替换字节)。
