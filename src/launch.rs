@@ -111,8 +111,28 @@ mod imp {
         sz_exe_path: [u16; 260],
     }
 
+    #[repr(C)]
+    struct PROCESSENTRY32W {
+        dw_size: u32,
+        cnt_usage: u32,
+        th32_process_id: u32,
+        th32_default_heap_id: usize,
+        th32_module_id: u32,
+        cnt_threads: u32,
+        th32_parent_process_id: u32,
+        pc_pri_class_base: i32,
+        dw_flags: u32,
+        sz_exe_file: [u16; 260],
+    }
+
+    const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
     const TH32CS_SNAPMODULE: u32 = 0x0000_0008;
     const TH32CS_SNAPMODULE32: u32 = 0x0000_0010;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn MessageBoxW(hwnd: *mut c_void, text: *const u16, caption: *const u16, typ: u32) -> i32;
+    }
 
     #[link(name = "kernel32")]
     extern "system" {
@@ -145,12 +165,67 @@ mod imp {
         fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> *mut c_void;
         fn Module32FirstW(snap: *mut c_void, me: *mut MODULEENTRY32W) -> i32;
         fn Module32NextW(snap: *mut c_void, me: *mut MODULEENTRY32W) -> i32;
+        fn Process32FirstW(snap: *mut c_void, pe: *mut PROCESSENTRY32W) -> i32;
+        fn Process32NextW(snap: *mut c_void, pe: *mut PROCESSENTRY32W) -> i32;
         fn GetModuleHandleA(n: *const u8) -> *mut c_void;
         fn GetProcAddress(h: *mut c_void, n: *const u8) -> *mut c_void;
     }
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    /// 统计当前已运行的客户端实例数（按 exe 名，大小写无关）
+    unsafe fn count_running_clients(exe_name: &str) -> usize {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap.is_null() || snap == (-1isize as *mut c_void) {
+            return 0;
+        }
+        let mut pe: PROCESSENTRY32W = std::mem::zeroed();
+        pe.dw_size = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut n = 0usize;
+        let mut ok = Process32FirstW(snap, &mut pe);
+        while ok != 0 {
+            let len = pe.sz_exe_file.iter().position(|&c| c == 0).unwrap_or(pe.sz_exe_file.len());
+            let name = String::from_utf16_lossy(&pe.sz_exe_file[..len]);
+            if name.eq_ignore_ascii_case(exe_name) {
+                n += 1;
+            }
+            ok = Process32NextW(snap, &mut pe);
+        }
+        CloseHandle(snap);
+        n
+    }
+
+    /// 中文提示框（自研登录器：双开上限等）
+    unsafe fn msg_cn(text: &str, caption: &str) {
+        let t = wide(text);
+        let c = wide(caption);
+        MessageBoxW(std::ptr::null_mut(), t.as_ptr(), c.as_ptr(), 0x0000_0040);
+    }
+
+    /// 把游戏内置英文报错文案热替换为 GBK 中文（挂起态下写 .data 静态字符串，字节数与原串等长槽位）
+    ///  0x715D20: "The Lineage Client was overloaded?." → "客户端同时开启数量已达上限!"
+    ///  0x715D44: "The Lineage Client was overloaded#." → "最多只能同时开启2个客户端!"
+    ///  0x7176DC: "Error"                              → "提示"
+    unsafe fn localize_guest_messages(proc: *mut c_void) {
+        const CNT_LIMIT: &[u8] = &[
+            0xbf, 0xcd, 0xbb, 0xa7, 0xb6, 0xcb, 0xcd, 0xac, 0xca, 0xb1, 0xbf, 0xaa, 0xc6, 0xf4,
+            0xca, 0xfd, 0xc1, 0xbf, 0xd2, 0xd1, 0xb4, 0xef, 0xc9, 0xcf, 0xcf, 0xde, 0x21,
+        ];
+        const OVERLOAD: &[u8] = &[
+            0xd7, 0xee, 0xb6, 0xe0, 0xd6, 0xbb, 0xc4, 0xdc, 0xcd, 0xac, 0xca, 0xb1, 0xbf, 0xaa,
+            0xc6, 0xf4, 0x32, 0xb8, 0xf6, 0xbf, 0xcd, 0xbb, 0xa7, 0xb6, 0xcb, 0x21,
+        ];
+        const CAPTION: &[u8] = &[0xcc, 0xe1, 0xca, 0xbe, 0x00];
+        let mut b1 = [0u8; 35];
+        b1[..CNT_LIMIT.len()].copy_from_slice(CNT_LIMIT);
+        let mut b2 = [0u8; 35];
+        b2[..OVERLOAD.len()].copy_from_slice(OVERLOAD);
+        let mut n = 0usize;
+        let _ = WriteProcessMemory(proc, 0x0071_5D20 as *mut c_void, b1.as_ptr() as *const c_void, 35, &mut n);
+        let _ = WriteProcessMemory(proc, 0x0071_5D44 as *mut c_void, b2.as_ptr() as *const c_void, 35, &mut n);
+        let _ = WriteProcessMemory(proc, 0x0071_76DC as *mut c_void, CAPTION.as_ptr() as *const c_void, CAPTION.len(), &mut n);
     }
 
     /// 厂商登录器给游戏打的两处运行期补丁：(地址, 期望原字节, 替换字节)。
@@ -448,6 +523,13 @@ mod imp {
         if !exe.is_file() {
             return Err(format!("找不到游戏程序: {}", exe.display()));
         }
+        // 双开上限：最多同时运行 2 个客户端（超出弹中文提示并退出，不拉起游戏）
+        const MAX_CLIENTS: usize = 2;
+        let running = unsafe { count_running_clients(exe_name) };
+        if running >= MAX_CLIENTS {
+            unsafe { msg_cn("最多只能同时开启 2 个客户端，请先关闭其中一个后再试。", "龙潭天堂"); }
+            return Err(format!("已达到双开上限（已运行 {} 个客户端）", running));
+        }
         let app = wide(&exe.to_string_lossy());
         let mut cmd = wide(&format!("\"{}\" {}", exe.display(), args));
         let cwd = wide(&client.to_string_lossy());
@@ -499,6 +581,12 @@ mod imp {
                     String::from_utf16_lossy(&cmd[..cmd.len() - 1])
                 ));
             }
+            // ★ 双开支持（上限 2 已由上面的进程计数把关）：
+            //   游戏本体单实例检查在 0x4D53B5（CreateMutexA("Lin040FF937") 已存在时弹英文 overloaded 并退出），
+            //   挂起态把该 je 改成 jmp（74 14 → EB 14），让第二、第三个进程都能过互斥体检查；
+            //   同时把游戏内置的英文错误文案热替换为中文（兜底，不走启动器也显示中文）。
+            let _ = try_patch(pi.h_process, 0x004D_53B5, &[0x74, 0x14], &[0xEB, 0x14]);
+            localize_guest_messages(pi.h_process);
             ResumeThread(pi.h_thread);
 
             // 脱壳重建版已内置补丁，这里通常打不中（空转约 4s），属正常；
