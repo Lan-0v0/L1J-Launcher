@@ -1,9 +1,27 @@
 //! 启动游戏（自研原生链）
 //!
-//! 链路：建启动标记 → 挂起创建游戏 → 注入 `login.dll` → 恢复线程 → 等游戏退出。
+//! 链路：建启动标记 tcuhwmyi → 挂起创建游戏 → 恢复主线程 → 等游戏进入登录前阶段
+//!      → 劫持游戏主线程执行 `LoadLibraryW(login.dll)` 并还原现场 → 等游戏退出。
 //!
 //! 不套 `login_old.exe` / `quiet.dll` 那层厂商外壳：我们自己直启游戏本体，
-//! 只借 `login.dll` 的账密对话框 + 本地中继（由游戏在挂起态被注入后接管）。
+//! 只借 `login.dll` 的账密对话框 + 本地中继。
+//!
+//! 两处必须照厂商来的细节（2026-12-20 对照实验定位，详见 docs/03_启动与登录链.md）：
+//!
+//! 1. **标记 `tcuhwmyi` 的布局**：`login.dll` 在初始化里读这份共享内存。只有厂商
+//!    `login_old.exe` 写的那几个字段（`+0x14=0x30`、`+0x21C=1`、`+0x220=1`、
+//!    `+0x228="http://"`、`+0x3E8=1`）在位时，它才会装 `WH_KEYBOARD` 钩子；
+//!    旧版自研布局（`+0x08=1` / `+0x0C=0xF5C645C4` / `+0x14="TW13032701.pak"`）
+//!    会让它走降级路径——**钩子根本不装**，进游戏按 Home 呼不出 LinHelperZ。
+//!
+//! 2. **注入必须让 `login.dll` 的 DllMain 跑在游戏主线程上**：它在初始化里
+//!    `SetWindowsHookExW(WH_KEYBOARD, login.dll!0xB860, hmod, GetCurrentThreadId())`，
+//!    钩子挂的是「执行 DllMain 的那个线程」。原来用 `CreateRemoteThread(LoadLibraryW)`
+//!    注入，DllMain 跑在临时远程线程上：钩子句柄虽然写进了 `[login.dll+0x6B9B4]`，
+//!    但远程线程随 LoadLibraryW 返回立刻退出，钩子等于废了（Home 仍然没反应）。
+//!    所以改成：等游戏跑起来后，把**游戏主线程**挂起 → 校验 EIP 已在游戏镜像内
+//!    （在 ntdll 里动手会撞 loader/堆锁，实测直接崩）→ 改写 EIP/ESP 让它执行一段
+//!    shellcode（`LoadLibraryW(login.dll)` 后还原寄存器、ESP、EIP 跳回原处）。
 //!
 //! 关于补丁：无壳客户端（`TW13032701.bin` 的脱壳重建版）已经把厂商登录器那两处
 //! 运行期补丁（`0x4D5AF2` / `0x4E4320`）烘进镜像，落盘字节就是 `90 E9`。
@@ -47,6 +65,55 @@ mod imp {
         dw_thread_id: u32,
     }
 
+    /// x86 `CONTEXT`（716 字节）。字段顺序与偏移必须和 Win32 头完全一致。
+    #[repr(C)]
+    struct CONTEXT {
+        context_flags: u32,
+        dr0: u32,
+        dr1: u32,
+        dr2: u32,
+        dr3: u32,
+        dr6: u32,
+        dr7: u32,
+        float_save: [u32; 28],
+        seg_gs: u32,
+        seg_fs: u32,
+        seg_es: u32,
+        seg_ds: u32,
+        edi: u32,
+        esi: u32,
+        ebx: u32,
+        edx: u32,
+        ecx: u32,
+        eax: u32,
+        ebp: u32,
+        eip: u32,
+        seg_cs: u32,
+        eflags: u32,
+        esp: u32,
+        seg_ss: u32,
+        extended_registers: [u32; 128],
+    }
+
+    const CONTEXT_FULL: u32 = 0x0001_0007;
+
+    #[repr(C)]
+    struct MODULEENTRY32W {
+        dw_size: u32,
+        th32_module_id: u32,
+        th32_process_id: u32,
+        glblcnt_usage: u32,
+        proccnt_usage: u32,
+        mod_base_addr: *mut u8,
+        mod_base_size: u32,
+        h_module: *mut c_void,
+        sz_module: [u16; 256],
+        sz_exe_path: [u16; 260],
+    }
+
+    const TH32CS_SNAPMODULE: u32 = 0x0000_0008;
+    const TH32CS_SNAPMODULE32: u32 = 0x0000_0010;
+
     #[link(name = "kernel32")]
     extern "system" {
         fn WaitForSingleObject(h: *mut c_void, ms: u32) -> u32;
@@ -71,11 +138,13 @@ mod imp {
         ) -> i32;
         fn CloseHandle(h: *mut c_void) -> i32;
         fn VirtualAllocEx(h: *mut c_void, addr: *mut c_void, size: usize, typ: u32, prot: u32) -> *mut c_void;
-        fn CreateRemoteThread(h: *mut c_void, sa: *mut c_void, stack: usize,
-                               start: unsafe extern "system" fn(*mut c_void) -> u32,
-                               param: *mut c_void, flags: u32, tid: *mut u32) -> *mut c_void;
         fn ResumeThread(h: *mut c_void) -> u32;
-        fn GetExitCodeThread(h: *mut c_void, code: *mut u32) -> i32;
+        fn SuspendThread(h: *mut c_void) -> u32;
+        fn GetThreadContext(h: *mut c_void, ctx: *mut CONTEXT) -> i32;
+        fn SetThreadContext(h: *mut c_void, ctx: *const CONTEXT) -> i32;
+        fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> *mut c_void;
+        fn Module32FirstW(snap: *mut c_void, me: *mut MODULEENTRY32W) -> i32;
+        fn Module32NextW(snap: *mut c_void, me: *mut MODULEENTRY32W) -> i32;
         fn GetModuleHandleA(n: *const u8) -> *mut c_void;
         fn GetProcAddress(h: *mut c_void, n: *const u8) -> *mut c_void;
     }
@@ -157,41 +226,194 @@ mod imp {
         hit
     }
 
-    /// 挂起状态下把 DLL 注入游戏（厂商登录器的核心动作）。
-    ///
-    /// 返回模块基址；0 表示 DllMain 返回了 FALSE 或加载失败。
-    unsafe fn inject_dll(proc: *mut c_void, client: &Path, file: &str) -> u32 {
-        let dll = client.join(file);
-        if !dll.is_file() { return 0; }
-        let mut pb: Vec<u16> = dll.as_os_str().to_string_lossy().encode_utf16().collect();
-        pb.push(0);
-        let mem = VirtualAllocEx(proc, std::ptr::null_mut(), 4096, 0x3000, 0x04);
-        if mem.is_null() { return 0; }
-        let mut w = 0usize;
-        let nbytes = pb.len() * 2;
-        if WriteProcessMemory(proc, mem, pb.as_ptr() as *const c_void, nbytes, &mut w) == 0 {
-            return 0;
+    /// 读目标进程一个 u32。
+    unsafe fn read_u32(proc: *mut c_void, va: usize) -> Option<u32> {
+        let mut v = 0u32;
+        let mut got = 0usize;
+        if ReadProcessMemory(proc, va as *const c_void, &mut v as *mut u32 as *mut c_void, 4, &mut got) != 0
+            && got == 4
+        {
+            Some(v)
+        } else {
+            None
         }
-        let k32 = GetModuleHandleA(b"kernel32.dll\0".as_ptr());
-        let load = GetProcAddress(k32, b"LoadLibraryW\0".as_ptr());
-        if load.is_null() { return 0; }
-        let f: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(load);
-        let th = CreateRemoteThread(proc, std::ptr::null_mut(), 0, f, mem, 0, std::ptr::null_mut());
-        if th.is_null() { return 0; }
-        WaitForSingleObject(th, 10000);
-        // LoadLibraryW 的返回值 = 模块基址；0 = 失败（DllMain 返回了 FALSE）
-        let mut code: u32 = 0;
-        GetExitCodeThread(th, &mut code);
-        CloseHandle(th);
-        code
     }
 
-    /// 创建 "tcuhwmyi" 共享内存（厂商结构实证，2026-10-19 用原始 4 区包抓到）：
-    ///   +0x08 u32 = 1
-    ///   +0x0C u32 = 会话值（厂商样本 C4 45 C6 F5，语义未知，照抄一个固定值）
-    ///   +0x14 UTF-16 = "<游戏名>.pak"  例 "TW13032701.pak"
-    /// 写全 0 会让 login.dll 走降级路径（连壳内默认地址），必须按此结构写。
-    unsafe fn create_launcher_marker(pak_stem: &str) {
+    /// 读游戏镜像 PE 头，返回 `[代码起点, 基址+SizeOfImage)`；读不到时给保守默认值。
+    unsafe fn image_bounds(proc: *mut c_void) -> (u32, u32) {
+        const BASE: usize = 0x0040_0000;
+        let mut hdr = [0u8; 0x200];
+        let mut got = 0usize;
+        let ok = ReadProcessMemory(proc, BASE as *const c_void, hdr.as_mut_ptr() as *mut c_void, hdr.len(), &mut got) != 0
+            && got == hdr.len();
+        if ok && &hdr[..2] == b"MZ" {
+            let e = u32::from_le_bytes([hdr[0x3c], hdr[0x3d], hdr[0x3e], hdr[0x3f]]) as usize;
+            if e + 0x58 <= hdr.len() && &hdr[e..e + 4] == b"PE\0\0" {
+                let opt = e + 24;
+                let soi = u32::from_le_bytes([hdr[opt + 0x38], hdr[opt + 0x39], hdr[opt + 0x3a], hdr[opt + 0x3b]]);
+                if soi >= 0x10_0000 {
+                    return (0x0040_1000, 0x0040_0000 + soi);
+                }
+            }
+        }
+        (0x0040_1000, 0x008C_0000)
+    }
+
+    /// 等 login.dll 出现在目标进程模块表里，返回基址（超时返回 0）。
+    unsafe fn wait_module(pid: u32, name: &str, timeout_ms: u32) -> u32 {
+        let want: Vec<u16> = name.encode_utf16().collect();
+        let mut waited = 0u32;
+        loop {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
+            if snap as isize != -1 && !snap.is_null() {
+                let mut me: MODULEENTRY32W = std::mem::zeroed();
+                me.dw_size = std::mem::size_of::<MODULEENTRY32W>() as u32;
+                let mut ok = Module32FirstW(snap, &mut me) != 0;
+                while ok {
+                    let end = me.sz_module.iter().position(|&c| c == 0).unwrap_or(256).min(256);
+                    let hit = end == want.len()
+                        && me.sz_module[..end]
+                            .iter()
+                            .zip(want.iter())
+                            .all(|(&a, &b)| a == b || (a | 0x20) == (b | 0x20));
+                    if hit {
+                        let base = me.mod_base_addr as usize as u32;
+                        CloseHandle(snap);
+                        return base;
+                    }
+                    ok = Module32NextW(snap, &mut me) != 0;
+                }
+                CloseHandle(snap);
+            }
+            if waited >= timeout_ms { return 0; }
+            Sleep(25);
+            waited += 25;
+        }
+    }
+
+    /// 在目标进程写一段 shellcode：`pushfd; pushad; push path; mov eax,LoadLibraryW;
+    /// call eax; popad; popfd; mov esp,orig_esp; jmp orig_eip`。
+    /// 返回入口地址；None = 分配/写入失败。
+    unsafe fn write_loader_shellcode(
+        proc: *mut c_void,
+        load_library_w: usize,
+        path: &[u16],
+        orig_eip: u32,
+        orig_esp: u32,
+    ) -> Option<u32> {
+        let mem = VirtualAllocEx(proc, std::ptr::null_mut(), 0x2000, 0x3000, 0x40);
+        if mem.is_null() { return None; }
+        let base = mem as usize as u32;
+        let path_va = base + 0x800;
+        let mut sc: Vec<u8> = Vec::with_capacity(64);
+        sc.push(0x9c);
+        sc.push(0x60);                                                 // pushfd; pushad
+        sc.push(0x68);
+        sc.extend_from_slice(&path_va.to_le_bytes());                  // push path_va
+        sc.push(0xb8);
+        sc.extend_from_slice(&(load_library_w as u32).to_le_bytes());  // mov eax, LoadLibraryW
+        sc.extend_from_slice(&[0xff, 0xd0]);                           // call eax（stdcall，被调方清参）
+        sc.push(0x61);
+        sc.push(0x9d);                                                 // popad; popfd
+        sc.push(0xbc);
+        sc.extend_from_slice(&orig_esp.to_le_bytes());                 // mov esp, orig_esp
+        sc.push(0xe9);
+        let after_jmp = base.wrapping_add(sc.len() as u32).wrapping_add(4);
+        sc.extend_from_slice(&orig_eip.wrapping_sub(after_jmp).to_le_bytes()); // jmp orig_eip
+
+        let mut buf = sc.clone();
+        buf.resize(0x800, 0);
+        let mut n = 0usize;
+        if WriteProcessMemory(proc, base as *mut c_void, buf.as_ptr() as *const c_void, buf.len(), &mut n) == 0
+            || n != buf.len()
+        {
+            return None;
+        }
+        let mut n2 = 0usize;
+        if WriteProcessMemory(
+            proc, path_va as *mut c_void, path.as_ptr() as *const c_void, path.len() * 2, &mut n2,
+        ) == 0
+            || n2 != path.len() * 2
+        {
+            return None;
+        }
+        Some(base)
+    }
+
+    /// 等游戏进入登录前阶段，再劫持**游戏主线程**加载 `login.dll`。
+    ///
+    /// 返回 login.dll 基址；0 = 没等到安全时机 / 加载失败。
+    unsafe fn inject_on_main_thread(
+        proc: *mut c_void,
+        thread: *mut c_void,
+        pid: u32,
+        client: &Path,
+        file: &str,
+    ) -> u32 {
+        let dll = client.join(file);
+        if !dll.is_file() { return 0; }
+        let mut path: Vec<u16> = dll.as_os_str().to_string_lossy().encode_utf16().collect();
+        path.push(0);
+        let load_library_w = {
+            let k32 = GetModuleHandleA(b"kernel32.dll\0".as_ptr());
+            if k32.is_null() { return 0; }
+            GetProcAddress(k32, b"LoadLibraryW\0".as_ptr()) as usize
+        };
+        if load_library_w == 0 { return 0; }
+
+        // 1) 等游戏走过启动/自检阶段，进入登录前状态（[0x7AB4C4] ∈ 7..=9）。
+        //    超时也往下试（EIP 校验兜底），只是成功率低。
+        let mut waited = 0u32;
+        while waited < 30_000 {
+            if let Some(st) = read_u32(proc, 0x007A_B4C4) {
+                if (7..=9).contains(&st) { break; }
+            }
+            Sleep(25);
+            waited += 25;
+        }
+        let (lo, hi) = image_bounds(proc);
+
+        // 2) 挂起主线程 → EIP 在游戏镜像内才改写；不在就恢复、15ms 后重试。
+        for _ in 0..600 {
+            if SuspendThread(thread) == u32::MAX {
+                Sleep(15);
+                continue;
+            }
+            let mut ctx: CONTEXT = std::mem::zeroed();
+            ctx.context_flags = CONTEXT_FULL;
+            let got_ctx = GetThreadContext(thread, &mut ctx) != 0;
+            if got_ctx && ctx.eip >= lo && ctx.eip < hi {
+                let orig_eip = ctx.eip;
+                let orig_esp = ctx.esp;
+                if let Some(stub) = write_loader_shellcode(proc, load_library_w, &path, orig_eip, orig_esp) {
+                    ctx.eip = stub;
+                    ctx.esp = orig_esp.wrapping_sub(0x800);
+                    let set_ok = SetThreadContext(thread, &ctx) != 0;
+                    ResumeThread(thread);
+                    if set_ok {
+                        let base = wait_module(pid, "login.dll", 8000);
+                        if base != 0 { return base; }
+                    }
+                    return 0;
+                }
+            }
+            ResumeThread(thread);
+            Sleep(15);
+        }
+        0
+    }
+
+    /// 创建 "tcuhwmyi" 共享内存启动标记（厂商 login_old.exe 实测布局，2026-12-20 抓取）：
+    ///   +0x14  u32 = 0x30
+    ///   +0x21C u32 = 1
+    ///   +0x220 u32 = 1
+    ///   +0x228 UTF-16 = "http://"（7 字符 + NUL）
+    ///   +0x3E8 u32 = 1
+    ///
+    /// login.dll 初始化时读这份映射：只有这样写它才装 WH_KEYBOARD 钩子（LinHelperZ 的
+    /// Home 热键）。旧版自研布局（+0x08=1 / +0x0C=0xF5C645C4 / +0x14="<游戏名>.pak"，
+    /// 来自另一份 2026-10-19 样本）会让 login.dll 走降级路径，**连钩子都不装**。
+    unsafe fn create_launcher_marker() {
         let mut name: Vec<u16> = "tcuhwmyi".encode_utf16().collect();
         name.push(0);
         let h = CreateFileMappingW(
@@ -206,25 +428,21 @@ mod imp {
         let p = MapViewOfFile(h, 0x000F001F, 0, 0, 4096);
         if p.is_null() { return; }
         let base = p as *mut u8;
-        std::ptr::write_bytes(base, 0, 128);
-        *(base.add(0x08) as *mut u32) = 1;
-        *(base.add(0x0C) as *mut u32) = 0xF5C6_45C4;
-        let pak: Vec<u16> = format!("{}.pak", pak_stem).encode_utf16().collect();
-        for (i, c) in pak.iter().enumerate() {
-            if 0x14 + i * 2 + 2 > 128 { break; }
-            *(base.add(0x14 + i * 2) as *mut u16) = *c;
+        std::ptr::write_bytes(base, 0, 4096);
+        *(base.add(0x14) as *mut u32) = 0x30;
+        *(base.add(0x21C) as *mut u32) = 1;
+        *(base.add(0x220) as *mut u32) = 1;
+        for (i, c) in "http://".encode_utf16().enumerate() {
+            *(base.add(0x228 + i * 2) as *mut u16) = c;
         }
+        *(base.add(0x3E8) as *mut u32) = 1;
     }
 
     /// 直启游戏本体。启动器自身已提权，子进程继承管理员令牌。
     /// 不能用 ShellExecute("runas")——`.bin` 没有文件关联，会报"没有应用程序与该文件有关联"。
     pub fn run(client: &Path, exe_name: &str, args: &str) -> Result<(), String> {
         // 必须在启动游戏之前建好标记，游戏启动时会检查
-        let stem = std::path::Path::new(exe_name)
-            .file_stem()
-            .map(|v| v.to_string_lossy().to_string())
-            .unwrap_or_else(|| "TW13032701".into());
-        unsafe { create_launcher_marker(&stem); }
+        unsafe { create_launcher_marker(); }
 
         let exe = client.join(exe_name);
         if !exe.is_file() {
@@ -260,7 +478,7 @@ mod imp {
             dw_thread_id: 0,
         };
         unsafe {
-            let flags: u32 = 0x00000004; // 挂起创建，注入完再恢复
+            let flags: u32 = 0x00000004; // 挂起创建，设好环境后再恢复主线程
             let ok = CreateProcessW(
                 app.as_ptr(),
                 cmd.as_mut_ptr(),
@@ -281,12 +499,23 @@ mod imp {
                     String::from_utf16_lossy(&cmd[..cmd.len() - 1])
                 ));
             }
-            // ★ 在游戏跑任何代码之前，把 login.dll（登录 UI 库）注入进去
-            let base = inject_dll(pi.h_process, client, "login.dll");
             ResumeThread(pi.h_thread);
 
-            // 脱壳重建版已内置补丁，这里通常打不中（返回 0），属正常
-            apply_runtime_patch(pi.h_process);
+            // 脱壳重建版已内置补丁，这里通常打不中（空转约 4s），属正常；
+            // 放后台线程，别耽误下面主线程劫持的时机。
+            let proc_ref = pi.h_process as usize;
+            std::thread::spawn(move || {
+                apply_runtime_patch(proc_ref as *mut c_void);
+            });
+
+            // ★ 等游戏进入登录前阶段后，劫持主线程加载 login.dll（见文件头说明）
+            let base = inject_on_main_thread(
+                pi.h_process,
+                pi.h_thread,
+                pi.dw_process_id,
+                client,
+                "login.dll",
+            );
 
             WaitForSingleObject(pi.h_process, 0xFFFF_FFFF);
             CloseHandle(pi.h_thread);
@@ -343,7 +572,7 @@ pub fn launch_game_with_ip(client: &Path, exe_name: &str, ip: &str) -> Result<()
     }
     #[cfg(not(windows))]
     {
-        let _ = (client, exe_name);
+        let _ = (client, exe_name, arg);
         Err("仅支持 Windows".into())
     }
 }
